@@ -3,6 +3,7 @@ import pytest
 from api.auth_api import AuthApi
 from api.bookings_api import BookingsApi
 from config import ADMIN, BASE_URL, USER
+from data.builders import booking_payload
 
 
 def get_token(auth_api, credentials):
@@ -45,3 +46,14 @@ def bookings_to_delete(admin_bookings_api):
         if response.status_code != 204:
             not_deleted.append(f"{bookings_id}: {response.status_code} {response.text}")
         assert not not_deleted, f"Cleanup failed: {not_deleted}"
+
+
+@pytest.fixture
+def new_booking(user_bookings_api, bookings_to_delete):
+    payload = booking_payload(nights=2)
+    response = user_bookings_api.create(payload)
+    assert response.status_code == 201, response.text
+
+    booking = response.json()
+    bookings_to_delete.append(booking["id"])
+    return booking

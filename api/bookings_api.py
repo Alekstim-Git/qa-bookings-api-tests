@@ -13,3 +13,7 @@ class BookingsApi:
     def delete(self, booking_id):
         url = f"{self.base_url}/api/bookings/{booking_id}"
         return requests.delete(url, headers=self.headers, timeout=10)
+
+    def get(self, booking_id):
+        url = f"{self.base_url}/api/bookings/{booking_id}"
+        return requests.get(url, headers=self.headers, timeout=10)
