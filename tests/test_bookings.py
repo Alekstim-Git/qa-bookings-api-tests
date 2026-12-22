@@ -16,10 +16,7 @@ def test_create_booking(user_bookings_api, bookings_to_delete):
 
 
 def test_get_booking_by_id(user_bookings_api, new_booking):
-    booking_id = new_booking["id"]
-    response = user_bookings_api.get(booking_id)
+    response = user_bookings_api.get(new_booking["id"])
 
     assert response.status_code == 200, response.text
-    fetched = response.json()
-
-    assert fetched == new_booking
+    assert response.json() == new_booking

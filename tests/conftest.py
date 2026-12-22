@@ -50,10 +50,8 @@ def bookings_to_delete(admin_bookings_api):
 
 @pytest.fixture
 def new_booking(user_bookings_api, bookings_to_delete):
-    payload = booking_payload(nights=2)
-    response = user_bookings_api.create(payload)
+    response = user_bookings_api.create(booking_payload())
     assert response.status_code == 201, response.text
-
     booking = response.json()
     bookings_to_delete.append(booking["id"])
     return booking
