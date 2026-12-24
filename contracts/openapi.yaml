@@ -1,0 +1,1015 @@
+openapi: 3.0.3
+info:
+  title: QA Bookings API
+  version: 3.0.0
+  description: |
+    **QA Bookings** is a training hotel booking system (50 rooms, 3 categories).
+
+    This specification describes the **expected (required) behaviour** of the system.
+    It is the single source of truth for developers and testers. If the application
+    behaves differently from this document, that is a defect of the application.
+
+    ### How to authorize in Swagger UI
+    1. `POST /api/auth/login` -> **Try it out** -> use a training account (see below) -> **Execute**.
+    2. Copy the value of `accessToken` from the response.
+    3. Press the **Authorize** button (top right), paste the token (without the word `Bearer`) -> **Authorize**.
+    4. Now protected endpoints (lock icon) can be called.
+
+    ### Training accounts
+    | Role | Email | Password |
+    |---|---|---|
+    | admin | `admin@qabookings.test` | `Admin123!` |
+    | user | `anna@qabookings.test` | `Anna123!` |
+    | user | `mark@qabookings.test` | `Mark123!` |
+
+    ### Business rules
+    Descriptions of the operations reference business rules **BR-01 ... BR-11**
+    (full text: `REQUIREMENTS.md` of the training stand).
+
+    | Rule | Summary |
+    |---|---|
+    | BR-01 | `roomNumber` must reference an existing room (1-50). |
+    | BR-02 | `checkIn` and `checkOut` are real calendar dates `YYYY-MM-DD`; `checkIn` is not in the past; `checkOut` is later than `checkIn`; 1-30 nights. |
+    | BR-03 | `1 <= guests <= capacity` of the room. |
+    | BR-04 | Active bookings (`pending`, `confirmed`) of one room must not overlap. Periods are half-open `[checkIn, checkOut)`: a new guest may check in on the day the previous guest checks out. Applies to create, PUT and PATCH. |
+    | BR-05 | `nights` and `totalPrice` (= nights x pricePerNight) are calculated by the server; values sent by the client are ignored. |
+    | BR-06 | Status transitions: `pending -> confirmed`, `pending -> cancelled`, `confirmed -> cancelled`. `cancelled` is final. |
+    | BR-07 | A cancelled booking cannot be modified. |
+    | BR-08 | A user sees and changes only own bookings; admin sees and changes all. Someone else's booking is reported as `404`. |
+    | BR-09 | Only admin may delete a booking. Delete is physical: the booking disappears from the API, the database and the statistics. |
+    | BR-10 | Statistics: `totalRevenue` is the sum of `totalPrice` of **confirmed** bookings only. |
+    | BR-11 | Every error response has the same format: `ErrorResponse`. |
+
+    Dates are calendar dates in UTC. The server's current date is returned by `GET /api/info` (`today`).
+servers:
+  - url: /
+    description: The server that serves this documentation
+tags:
+  - name: Service
+    description: Health, readiness and version information
+  - name: Auth
+    description: Registration, login (JWT Bearer token), current user
+  - name: Rooms
+    description: Hotel rooms (public reference data) and availability search
+  - name: Bookings
+    description: Bookings - create, read, search, update, change status, delete
+  - name: Statistics
+    description: Booking statistics
+  - name: Reports
+    description: Asynchronous CSV report (202 Accepted -> polling -> download)
+  - name: Testing
+    description: Internal endpoint for the training environment (enabled only on training stands)
+
+paths:
+  /health:
+    get:
+      tags: [Service]
+      summary: Liveness check
+      description: Returns `200` whenever the application process is running. Does NOT check the database.
+      operationId: getHealth
+      responses:
+        '200':
+          description: The process is alive
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Health' }
+              example: { status: ok }
+
+  /ready:
+    get:
+      tags: [Service]
+      summary: Readiness check
+      description: Returns `200` only when the application is connected to MongoDB and can serve API requests.
+      operationId: getReady
+      responses:
+        '200':
+          description: Ready
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Ready' }
+              example: { ready: true, database: up }
+        '503':
+          description: Not ready (database unavailable)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Ready' }
+              example: { ready: false, database: down }
+
+  /api/info:
+    get:
+      tags: [Service]
+      summary: Application version and environment
+      operationId: getInfo
+      responses:
+        '200':
+          description: Application information
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Info' }
+              example:
+                name: QA Bookings
+                version: 3.0.0
+                build: stable
+                database: qa_bookings_v3
+                today: '2026-12-01'
+                serverTime: '2026-12-01T09:30:00.000Z'
+                apiDocs: /api-docs
+                openapi: /api-docs/openapi.yaml
+
+  /api/auth/register:
+    post:
+      tags: [Auth]
+      summary: Register a new user
+      description: Creates a user with role `user`. The password is never returned.
+      operationId: register
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterRequest' }
+            examples:
+              valid:
+                summary: Valid registration
+                value: { email: 'new.guest@example.com', password: 'Secret123!', name: 'New Guest' }
+      responses:
+        '201':
+          description: User created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+              example:
+                id: 6750a1f2c3d4e5f6a7b8c9d1
+                email: new.guest@example.com
+                name: New Guest
+                role: user
+                createdAt: '2026-12-01T09:30:00.000Z'
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '409':
+          description: Email is already registered
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example:
+                error:
+                  code: EMAIL_ALREADY_REGISTERED
+                  message: User with email anna@qabookings.test already exists
+                  details: [{ field: email, message: already registered }]
+
+  /api/auth/login:
+    post:
+      tags: [Auth]
+      summary: Log in and get an access token
+      description: |
+        Returns a JWT access token. Send it in every protected request:
+        `Authorization: Bearer <accessToken>`. The token expires after `expiresIn` seconds.
+      operationId: login
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+            examples:
+              user:
+                summary: User Anna
+                value: { email: anna@qabookings.test, password: 'Anna123!' }
+              admin:
+                summary: Administrator
+                value: { email: admin@qabookings.test, password: 'Admin123!' }
+      responses:
+        '200':
+          description: Logged in
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LoginResponse' }
+              example:
+                accessToken: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI2NzUwYTFmMmMzZDRlNWY2YTdiOGM5ZDAifQ.signature
+                tokenType: Bearer
+                expiresIn: 3600
+                user:
+                  id: 6750a1f2c3d4e5f6a7b8c9d0
+                  email: anna@qabookings.test
+                  name: Anna Levi
+                  role: user
+                  createdAt: '2026-12-01T09:00:00.000Z'
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401':
+          description: Wrong email or password
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example:
+                error: { code: INVALID_CREDENTIALS, message: Email or password is incorrect, details: [] }
+
+  /api/auth/me:
+    get:
+      tags: [Auth]
+      summary: Current user
+      operationId: getMe
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The user of the token
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/rooms:
+    get:
+      tags: [Rooms]
+      summary: List rooms
+      description: Public. Rooms are sorted by `number`. Rooms 1-30 are `standard`, 31-45 `deluxe`, 46-50 `suite`.
+      operationId: listRooms
+      parameters:
+        - name: category
+          in: query
+          schema: { type: string, enum: [standard, deluxe, suite] }
+          description: Only rooms of this category
+        - name: minCapacity
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 4 }
+          description: Only rooms with `capacity >= minCapacity`
+        - name: maxPrice
+          in: query
+          schema: { type: number, exclusiveMinimum: true, minimum: 0 }
+          description: Only rooms with `pricePerNight <= maxPrice`
+      responses:
+        '200':
+          description: Rooms
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RoomList' }
+              example:
+                items:
+                  - { number: 31, category: deluxe, title: Deluxe Room 31, capacity: 3, pricePerNight: 140, floor: 4, amenities: [Wi-Fi, TV, Bathtub, City view, Mini-bar] }
+                total: 1
+        '400': { $ref: '#/components/responses/ValidationError' }
+
+  /api/rooms/availability:
+    get:
+      tags: [Rooms]
+      summary: Rooms available for a period
+      description: |
+        Public. Returns rooms that have no active booking overlapping `[checkIn, checkOut)` (BR-04),
+        with the price for the whole stay. Dates follow BR-02, `guests` follows BR-03.
+      operationId: getAvailability
+      parameters:
+        - { name: checkIn, in: query, required: true, schema: { type: string, format: date }, example: '2030-06-10' }
+        - { name: checkOut, in: query, required: true, schema: { type: string, format: date }, example: '2030-06-13' }
+        - { name: guests, in: query, schema: { type: integer, minimum: 1, maximum: 4 }, description: 'Only rooms with capacity >= guests' }
+        - { name: category, in: query, schema: { type: string, enum: [standard, deluxe, suite] } }
+      responses:
+        '200':
+          description: Available rooms
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Availability' }
+              example:
+                checkIn: '2030-06-10'
+                checkOut: '2030-06-13'
+                nights: 3
+                items:
+                  - { number: 46, category: suite, title: Suite 46, capacity: 4, pricePerNight: 260, floor: 5, amenities: [Wi-Fi, Smart TV, Jacuzzi, Sea view, Mini-bar, Living room], totalPrice: 780 }
+                total: 1
+        '400': { $ref: '#/components/responses/ValidationError' }
+
+  /api/rooms/{number}:
+    get:
+      tags: [Rooms]
+      summary: One room
+      operationId: getRoom
+      parameters:
+        - { name: number, in: path, required: true, schema: { type: integer, minimum: 1 }, example: 12 }
+      responses:
+        '200':
+          description: The room
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Room' }
+              example: { number: 12, category: standard, title: Standard Room 12, capacity: 2, pricePerNight: 80, floor: 2, amenities: [Wi-Fi, TV, Shower] }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/bookings:
+    get:
+      tags: [Bookings]
+      summary: Search bookings (filter, sort, paginate)
+      description: |
+        A `user` receives only own bookings, `admin` receives all bookings (BR-08).
+        All filters are combined with AND.
+      operationId: listBookings
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: name, in: query, schema: { type: string }, description: 'Part of the guest name, case-insensitive', example: anna }
+        - { name: status, in: query, schema: { type: string, enum: [pending, confirmed, cancelled] } }
+        - { name: roomNumber, in: query, schema: { type: integer, minimum: 1, maximum: 50 } }
+        - { name: checkInFrom, in: query, schema: { type: string, format: date }, description: 'checkIn >= checkInFrom' }
+        - { name: checkInTo, in: query, schema: { type: string, format: date }, description: 'checkIn <= checkInTo' }
+        - name: sort
+          in: query
+          description: Sort field; prefix `-` means descending.
+          schema:
+            type: string
+            enum: [checkIn, -checkIn, createdAt, -createdAt, totalPrice, -totalPrice, name, -name]
+            default: -createdAt
+        - { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 10 } }
+      responses:
+        '200':
+          description: One page of bookings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BookingPage' }
+              example:
+                items:
+                  - id: 6750a1f2c3d4e5f6a7b8c9d0
+                    name: Test Guest
+                    email: test.guest@example.com
+                    roomNumber: 12
+                    checkIn: '2030-06-10'
+                    checkOut: '2030-06-13'
+                    guests: 2
+                    notes: Late check-in
+                    status: pending
+                    nights: 3
+                    totalPrice: 240
+                    ownerId: 6750a1f2c3d4e5f6a7b8c9aa
+                    createdAt: '2026-12-01T09:30:00.000Z'
+                    updatedAt: '2026-12-01T09:30:00.000Z'
+                page: 1
+                limit: 10
+                total: 1
+                totalPages: 1
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Bookings]
+      summary: Create a booking
+      description: |
+        Creates a booking owned by the current user. The new booking always has status `pending` (BR-06).
+
+        Validation: BR-01, BR-02, BR-03. Overlap with an active booking of the same room -> `409` (BR-04).
+        `nights` and `totalPrice` are calculated by the server (BR-05). Fields `status`, `nights`, `totalPrice`,
+        `id`, `ownerId` sent by the client are ignored.
+      operationId: createBooking
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BookingCreate' }
+            examples:
+              valid:
+                summary: Valid booking (use a future date)
+                value: { name: Test Guest, email: test.guest@example.com, roomNumber: 12, checkIn: '2030-06-10', checkOut: '2030-06-13', guests: 2, notes: Late check-in }
+              minimal:
+                summary: Only required fields
+                value: { name: Test Guest, email: test.guest@example.com, roomNumber: 12, checkIn: '2030-07-01', checkOut: '2030-07-02', guests: 1 }
+      responses:
+        '201':
+          description: Booking created
+          headers:
+            Location: { description: URL of the new booking, schema: { type: string }, example: /api/bookings/6750a1f2c3d4e5f6a7b8c9d0 }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Booking' }
+              examples:
+                created: { $ref: '#/components/examples/BookingPending' }
+        '400':
+          description: Validation failed (BR-01, BR-02, BR-03, BR-11)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              examples:
+                missingFields:
+                  summary: Required fields are missing
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: Request validation failed
+                      details:
+                        - { field: email, message: email is required }
+                        - { field: checkOut, message: checkOut is required }
+                wrongPeriod:
+                  summary: checkOut is not later than checkIn
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: Request validation failed
+                      details: [{ field: checkOut, message: checkOut must be later than checkIn }]
+                tooManyGuests:
+                  summary: More guests than the room capacity
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: Request validation failed
+                      details: [{ field: guests, message: Room 12 accepts at most 2 guests }]
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Overlap' }
+
+  /api/bookings/{id}:
+    parameters:
+      - $ref: '#/components/parameters/BookingId'
+    get:
+      tags: [Bookings]
+      summary: Get one booking
+      description: Someone else's booking (for a `user`) is reported as `404` (BR-08).
+      operationId: getBooking
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The booking
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Booking' }
+              examples:
+                booking: { $ref: '#/components/examples/BookingPending' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Bookings]
+      summary: Replace a booking (full update)
+      description: |
+        Replaces ALL updatable fields. Every required field must be sent; an omitted `notes` becomes empty.
+        `status` is not changed by PUT (use `PATCH /api/bookings/{id}/status`).
+        Rules: BR-01...BR-05 (overlap check excludes the booking itself), BR-07 (cancelled -> `409`), BR-08.
+      operationId: replaceBooking
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BookingReplace' }
+            examples:
+              valid:
+                value: { name: Test Guest, email: test.guest@example.com, roomNumber: 14, checkIn: '2030-06-10', checkOut: '2030-06-14', guests: 2, notes: '' }
+      responses:
+        '200':
+          description: Updated booking
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Booking' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/ModifyConflict' }
+    patch:
+      tags: [Bookings]
+      summary: Update some fields (partial update)
+      description: |
+        Changes only the fields that are sent; all other fields keep their values.
+        At least one field is required. Same rules as PUT.
+      operationId: patchBooking
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BookingPatch' }
+            examples:
+              guests: { summary: Change number of guests, value: { guests: 1 } }
+              room: { summary: Move to another room, value: { roomNumber: 20 } }
+      responses:
+        '200':
+          description: Updated booking
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Booking' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/ModifyConflict' }
+    delete:
+      tags: [Bookings]
+      summary: Delete a booking (admin only)
+      description: |
+        Physical delete (BR-09): afterwards the booking is not returned by the API, does not exist in the database
+        and is not counted in statistics. A `user` receives `403`. To cancel a booking use the status `cancelled`.
+      operationId: deleteBooking
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Deleted (no response body) }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/bookings/{id}/status:
+    parameters:
+      - $ref: '#/components/parameters/BookingId'
+    patch:
+      tags: [Bookings]
+      summary: Change booking status
+      description: |
+        Allowed transitions (BR-06): `pending -> confirmed`, `pending -> cancelled`, `confirmed -> cancelled`.
+        Any other transition (including to the same status) -> `409 INVALID_STATUS_TRANSITION`.
+        Unknown status value -> `400`.
+      operationId: changeBookingStatus
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StatusChange' }
+            examples:
+              confirm: { value: { status: confirmed } }
+              cancel: { value: { status: cancelled } }
+      responses:
+        '200':
+          description: Booking with the new status
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Booking' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Transition is not allowed (BR-06)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example:
+                error:
+                  code: INVALID_STATUS_TRANSITION
+                  message: Status cannot change from "cancelled" to "confirmed"
+                  details: [{ field: status, message: 'Allowed from "cancelled": nothing (final status)' }]
+
+  /api/statistics:
+    get:
+      tags: [Statistics]
+      summary: Booking statistics
+      description: |
+        `admin`: all bookings (`scope: all`); `user`: own bookings (`scope: own`).
+        `totalRevenue` = sum of `totalPrice` of confirmed bookings only (BR-10).
+        Deleted bookings are not counted (BR-09).
+      operationId: getStatistics
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Statistics
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Statistics' }
+              example:
+                scope: all
+                total: 18
+                byStatus: { pending: 7, confirmed: 8, cancelled: 3 }
+                byCategory: { standard: 9, deluxe: 6, suite: 3 }
+                totalRevenue: 6120
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/reports:
+    post:
+      tags: [Reports]
+      summary: Request a CSV report (asynchronous)
+      description: |
+        Starts generation and immediately answers `202 Accepted` with status `processing`.
+        Poll `GET /api/reports/{id}` until `status` is `ready` (usually a few seconds), then download it.
+        The report contains the bookings visible to the current user (BR-08).
+      operationId: createReport
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReportRequest' }
+            examples:
+              all: { value: { type: bookings, format: csv } }
+              confirmed: { value: { type: bookings, format: csv, filters: { status: confirmed } } }
+      responses:
+        '202':
+          description: Report generation started
+          headers:
+            Location: { description: URL to poll, schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Report' }
+              example: { id: 6750a1f2c3d4e5f6a7b8c9e0, type: bookings, format: csv, status: processing, filters: {}, rows: 0, createdAt: '2026-12-01T09:30:00.000Z' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/reports/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ReportId'
+    get:
+      tags: [Reports]
+      summary: Report status
+      operationId: getReport
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Report status. `readyAt` and `downloadUrl` are present only when `status` is `ready`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Report' }
+              example: { id: 6750a1f2c3d4e5f6a7b8c9e0, type: bookings, format: csv, status: ready, filters: {}, rows: 18, createdAt: '2026-12-01T09:30:00.000Z', readyAt: '2026-12-01T09:30:03.010Z', downloadUrl: /api/reports/6750a1f2c3d4e5f6a7b8c9e0/download }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/reports/{id}/download:
+    parameters:
+      - $ref: '#/components/parameters/ReportId'
+    get:
+      tags: [Reports]
+      summary: Download a ready report
+      description: CSV with header `id,name,email,roomNumber,checkIn,checkOut,guests,status,nights,totalPrice`.
+      operationId: downloadReport
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: CSV file
+          headers:
+            Content-Disposition: { schema: { type: string }, example: 'attachment; filename="bookings-report-6750a1f2c3d4e5f6a7b8c9e0.csv"' }
+          content:
+            text/csv:
+              schema: { type: string }
+              example: |
+                id,name,email,roomNumber,checkIn,checkOut,guests,status,nights,totalPrice
+                6750a1f2c3d4e5f6a7b8c9d0,Test Guest,test.guest@example.com,12,2030-06-10,2030-06-13,2,pending,3,240
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: The report is not ready yet
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example: { error: { code: REPORT_NOT_READY, message: 'Report 6750a1f2c3d4e5f6a7b8c9e0 is processing, try again later', details: [] } }
+
+  /api/testing/reset:
+    post:
+      tags: [Testing]
+      summary: Restore the training data (training stands only)
+      description: |
+        **Deletes ALL data** and loads the initial training data again (users, rooms, bookings with dates relative to today).
+        Works only when the stand is started with `ENABLE_TEST_API=true`, only with the correct `X-Test-Api-Key`,
+        and only for databases whose name starts with `qa_bookings_`. Not intended to be called from every test.
+      operationId: resetTrainingData
+      parameters:
+        - { name: X-Test-Api-Key, in: header, required: true, schema: { type: string }, example: qa-reset-key }
+      responses:
+        '200':
+          description: Data restored
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResetResult' }
+              example: { status: reset, database: qa_bookings_v3, users: 3, rooms: 50, bookings: 18, today: '2026-12-01' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: 'Token from POST /api/auth/login. Header: Authorization: Bearer <accessToken>'
+
+  parameters:
+    BookingId:
+      name: id
+      in: path
+      required: true
+      description: Booking id (24 hex characters)
+      schema: { type: string, pattern: '^[a-f0-9]{24}$' }
+      example: 6750a1f2c3d4e5f6a7b8c9d0
+    ReportId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[a-f0-9]{24}$' }
+      example: 6750a1f2c3d4e5f6a7b8c9e0
+
+  responses:
+    ValidationError:
+      description: Validation failed (BR-11)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example:
+            error:
+              code: VALIDATION_ERROR
+              message: Request validation failed
+              details: [{ field: roomNumber, message: roomNumber must be an integer between 1 and 50 }]
+    Unauthorized:
+      description: Token is missing, invalid or expired
+      headers:
+        WWW-Authenticate: { schema: { type: string }, example: Bearer }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example: { error: { code: UNAUTHORIZED, message: Authorization header is missing, details: [] } }
+    Forbidden:
+      description: The user is authenticated but not allowed to do this
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example: { error: { code: FORBIDDEN, message: Only users with role "admin" can do this, details: [] } }
+    NotFound:
+      description: Resource does not exist (or belongs to another user, BR-08)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example: { error: { code: NOT_FOUND, message: Booking 6750a1f2c3d4e5f6a7b8c9d0 not found, details: [] } }
+    Overlap:
+      description: The room is already booked for an overlapping period (BR-04)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example:
+            error:
+              code: BOOKING_OVERLAP
+              message: Room 12 is already booked for an overlapping period
+              details: [{ field: checkIn, message: 'Overlaps booking 6750a1f2c3d4e5f6a7b8c9d0 (2030-06-11 - 2030-06-15)' }]
+    ModifyConflict:
+      description: Overlap with another booking (BR-04) or the booking is cancelled (BR-07)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          examples:
+            overlap:
+              value: { error: { code: BOOKING_OVERLAP, message: Room 12 is already booked for an overlapping period, details: [] } }
+            cancelled:
+              value: { error: { code: BOOKING_CANCELLED, message: A cancelled booking cannot be modified, details: [] } }
+
+  examples:
+    BookingPending:
+      summary: A pending booking
+      value:
+        id: 6750a1f2c3d4e5f6a7b8c9d0
+        name: Test Guest
+        email: test.guest@example.com
+        roomNumber: 12
+        checkIn: '2030-06-10'
+        checkOut: '2030-06-13'
+        guests: 2
+        notes: Late check-in
+        status: pending
+        nights: 3
+        totalPrice: 240
+        ownerId: 6750a1f2c3d4e5f6a7b8c9aa
+        createdAt: '2026-12-01T09:30:00.000Z'
+        updatedAt: '2026-12-01T09:30:00.000Z'
+
+  schemas:
+    ErrorResponse:
+      type: object
+      description: Unified error format (BR-11)
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message, details]
+          properties:
+            code:
+              type: string
+              enum: [VALIDATION_ERROR, UNAUTHORIZED, INVALID_CREDENTIALS, FORBIDDEN, NOT_FOUND, BOOKING_OVERLAP,
+                     INVALID_STATUS_TRANSITION, BOOKING_CANCELLED, EMAIL_ALREADY_REGISTERED, REPORT_NOT_READY,
+                     SERVICE_UNAVAILABLE, INTERNAL_ERROR]
+            message: { type: string, minLength: 1 }
+            details:
+              type: array
+              items:
+                type: object
+                additionalProperties: false
+                required: [field, message]
+                properties:
+                  field: { type: string }
+                  message: { type: string }
+
+    Health:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { type: string, enum: [ok] }
+
+    Ready:
+      type: object
+      additionalProperties: false
+      required: [ready, database]
+      properties:
+        ready: { type: boolean }
+        database: { type: string, enum: [up, down] }
+
+    Info:
+      type: object
+      additionalProperties: false
+      required: [name, version, build, database, today, serverTime, apiDocs, openapi]
+      properties:
+        name: { type: string, example: QA Bookings }
+        version: { type: string, example: 3.0.0 }
+        build: { type: string, enum: [stable, release-candidate] }
+        database: { type: string, example: qa_bookings_v3 }
+        today: { type: string, format: date, description: Current server date (UTC) }
+        serverTime: { type: string, format: date-time }
+        apiDocs: { type: string }
+        openapi: { type: string }
+
+    RegisterRequest:
+      type: object
+      required: [email, password, name]
+      properties:
+        email: { type: string, format: email, example: new.guest@example.com }
+        password: { type: string, minLength: 8, maxLength: 64, example: 'Secret123!' }
+        name: { type: string, minLength: 2, maxLength: 100, example: New Guest }
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email, example: anna@qabookings.test }
+        password: { type: string, example: 'Anna123!' }
+
+    User:
+      type: object
+      additionalProperties: false
+      required: [id, email, name, role, createdAt]
+      properties:
+        id: { type: string, pattern: '^[a-f0-9]{24}$' }
+        email: { type: string, format: email }
+        name: { type: string }
+        role: { type: string, enum: [user, admin] }
+        createdAt: { type: string, format: date-time }
+
+    LoginResponse:
+      type: object
+      additionalProperties: false
+      required: [accessToken, tokenType, expiresIn, user]
+      properties:
+        accessToken: { type: string, minLength: 1 }
+        tokenType: { type: string, enum: [Bearer] }
+        expiresIn: { type: integer, minimum: 1, description: Token lifetime in seconds }
+        user: { $ref: '#/components/schemas/User' }
+
+    Room:
+      type: object
+      additionalProperties: false
+      required: [number, category, title, capacity, pricePerNight, floor, amenities]
+      properties:
+        number: { type: integer, minimum: 1, maximum: 50 }
+        category: { type: string, enum: [standard, deluxe, suite] }
+        title: { type: string }
+        capacity: { type: integer, minimum: 1, maximum: 4, description: Maximum number of guests }
+        pricePerNight: { type: number, minimum: 0 }
+        floor: { type: integer, minimum: 1 }
+        amenities: { type: array, items: { type: string } }
+
+    RoomList:
+      type: object
+      additionalProperties: false
+      required: [items, total]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Room' } }
+        total: { type: integer, minimum: 0 }
+
+    AvailableRoom:
+      type: object
+      additionalProperties: false
+      required: [number, category, title, capacity, pricePerNight, floor, amenities, totalPrice]
+      properties:
+        number: { type: integer, minimum: 1, maximum: 50 }
+        category: { type: string, enum: [standard, deluxe, suite] }
+        title: { type: string }
+        capacity: { type: integer, minimum: 1, maximum: 4 }
+        pricePerNight: { type: number, minimum: 0 }
+        floor: { type: integer, minimum: 1 }
+        amenities: { type: array, items: { type: string } }
+        totalPrice: { type: number, minimum: 0, description: 'nights x pricePerNight' }
+
+    Availability:
+      type: object
+      additionalProperties: false
+      required: [checkIn, checkOut, nights, items, total]
+      properties:
+        checkIn: { type: string, format: date }
+        checkOut: { type: string, format: date }
+        nights: { type: integer, minimum: 1, maximum: 30 }
+        items: { type: array, items: { $ref: '#/components/schemas/AvailableRoom' } }
+        total: { type: integer, minimum: 0 }
+
+    BookingCreate:
+      type: object
+      required: [name, email, roomNumber, checkIn, checkOut, guests]
+      properties:
+        name: { type: string, minLength: 2, maxLength: 100, example: Test Guest }
+        email: { type: string, format: email, example: test.guest@example.com }
+        roomNumber: { type: integer, minimum: 1, maximum: 50, example: 12, description: BR-01 }
+        checkIn: { type: string, format: date, example: '2030-06-10', description: 'BR-02: not in the past' }
+        checkOut: { type: string, format: date, example: '2030-06-13', description: 'BR-02: later than checkIn, at most 30 nights' }
+        guests: { type: integer, minimum: 1, example: 2, description: 'BR-03: at most the capacity of the room' }
+        notes: { type: string, maxLength: 500, example: Late check-in }
+
+    BookingReplace:
+      $ref: '#/components/schemas/BookingCreate'
+
+    BookingPatch:
+      type: object
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 2, maxLength: 100 }
+        email: { type: string, format: email }
+        roomNumber: { type: integer, minimum: 1, maximum: 50 }
+        checkIn: { type: string, format: date }
+        checkOut: { type: string, format: date }
+        guests: { type: integer, minimum: 1 }
+        notes: { type: string, maxLength: 500 }
+
+    Booking:
+      type: object
+      additionalProperties: false
+      required: [id, name, email, roomNumber, checkIn, checkOut, guests, notes, status, nights, totalPrice, ownerId, createdAt, updatedAt]
+      properties:
+        id: { type: string, pattern: '^[a-f0-9]{24}$' }
+        name: { type: string }
+        email: { type: string, format: email }
+        roomNumber: { type: integer, minimum: 1, maximum: 50 }
+        checkIn: { type: string, format: date }
+        checkOut: { type: string, format: date }
+        guests: { type: integer, minimum: 1 }
+        notes: { type: string, description: Empty string when there are no notes }
+        status: { type: string, enum: [pending, confirmed, cancelled] }
+        nights: { type: integer, minimum: 1, maximum: 30, description: 'BR-05' }
+        totalPrice: { type: number, minimum: 0, description: 'BR-05: nights x pricePerNight of the room' }
+        ownerId: { type: string, pattern: '^[a-f0-9]{24}$', description: Id of the user who created the booking }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    BookingPage:
+      type: object
+      additionalProperties: false
+      required: [items, page, limit, total, totalPages]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Booking' } }
+        page: { type: integer, minimum: 1 }
+        limit: { type: integer, minimum: 1, maximum: 100 }
+        total: { type: integer, minimum: 0, description: Number of bookings matching the filters (all pages) }
+        totalPages: { type: integer, minimum: 0 }
+
+    StatusChange:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [pending, confirmed, cancelled] }
+
+    Statistics:
+      type: object
+      additionalProperties: false
+      required: [scope, total, byStatus, byCategory, totalRevenue]
+      properties:
+        scope: { type: string, enum: [all, own] }
+        total: { type: integer, minimum: 0 }
+        byStatus:
+          type: object
+          additionalProperties: false
+          required: [pending, confirmed, cancelled]
+          properties:
+            pending: { type: integer, minimum: 0 }
+            confirmed: { type: integer, minimum: 0 }
+            cancelled: { type: integer, minimum: 0 }
+        byCategory:
+          type: object
+          additionalProperties: false
+          required: [standard, deluxe, suite]
+          properties:
+            standard: { type: integer, minimum: 0 }
+            deluxe: { type: integer, minimum: 0 }
+            suite: { type: integer, minimum: 0 }
+        totalRevenue: { type: number, minimum: 0, description: 'BR-10: confirmed bookings only' }
+
+    ReportRequest:
+      type: object
+      properties:
+        type: { type: string, enum: [bookings], default: bookings }
+        format: { type: string, enum: [csv], default: csv }
+        filters:
+          type: object
+          properties:
+            status: { type: string, enum: [pending, confirmed, cancelled] }
+
+    Report:
+      type: object
+      additionalProperties: false
+      required: [id, type, format, status, filters, rows, createdAt]
+      properties:
+        id: { type: string, pattern: '^[a-f0-9]{24}$' }
+        type: { type: string, enum: [bookings] }
+        format: { type: string, enum: [csv] }
+        status: { type: string, enum: [processing, ready, failed] }
+        filters: { type: object }
+        rows: { type: integer, minimum: 0 }
+        createdAt: { type: string, format: date-time }
+        readyAt: { type: string, format: date-time, description: Present only when status is ready }
+        downloadUrl: { type: string, description: Present only when status is ready }
+
+    ResetResult:
+      type: object
+      additionalProperties: false
+      required: [status, database, users, rooms, bookings, today]
+      properties:
+        status: { type: string, enum: [reset] }
+        database: { type: string }
+        users: { type: integer }
+        rooms: { type: integer }
+        bookings: { type: integer }
+        today: { type: string, format: date }

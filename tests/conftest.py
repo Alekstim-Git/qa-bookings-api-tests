@@ -1,9 +1,12 @@
 import pytest
+import requests
+from pymongo import MongoClient
 
 from api.auth_api import AuthApi
 from api.bookings_api import BookingsApi
-from config import ADMIN, BASE_URL, USER
+from config import ADMIN, BASE_URL, USER, MONGO_URL
 from data.builders import booking_payload
+from db.bookings_db import BookingsDb
 
 
 def get_token(auth_api, credentials):
@@ -55,3 +58,37 @@ def new_booking(user_bookings_api, bookings_to_delete):
     booking = response.json()
     bookings_to_delete.append(booking["id"])
     return booking
+
+@pytest.fixture
+def db_name(base_url):
+    """Имя базы той сборки, которую тестируем: из GET /api/info."""
+    url = f"{base_url}/api/info"
+    try:
+        response = requests.get(url, timeout=10)
+    except requests.RequestException as error:
+        raise RuntimeError(
+            f"Cannot get database name: {url} is unavailable "
+            f"({type(error).__name__})"
+        ) from None
+    assert response.status_code == 200, (
+        f"Cannot get database name: {url} -> "
+        f"{response.status_code} {response.text}"
+    )
+    database = response.json().get("database")
+    assert database, f"Cannot get database name: no 'database' in {url}"
+    return database
+
+
+@pytest.fixture
+def mongo_client():
+    """Одно подключение к MongoDB на весь запуск тестов."""
+    client = MongoClient(MONGO_URL, serverSelectionTimeoutMS=5000)
+    client.admin.command("ping")
+    yield client
+    client.close()
+
+
+@pytest.fixture
+def bookings_db(mongo_client, db_name):
+    """Коллекция bookings в базе тестируемой сборки."""
+    return BookingsDb(mongo_client[db_name])

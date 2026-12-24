@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Booking",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "name",
+    "email",
+    "roomNumber",
+    "checkIn",
+    "checkOut",
+    "guests",
+    "notes",
+    "status",
+    "nights",
+    "totalPrice",
+    "ownerId",
+    "createdAt",
+    "updatedAt"
+  ],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[a-f0-9]{24}$" },
+    "name": { "type": "string" },
+    "email": { "type": "string" },
+    "roomNumber": { "type": "integer" },
+    "checkIn": { "type": "string" },
+    "checkOut": { "type": "string" },
+    "guests": { "type": "integer" },
+    "notes": { "type": "string" },
+    "status": { "type": "string" },
+    "nights": { "type": "integer" },
+    "totalPrice": { "type": "number" },
+    "ownerId": { "type": "string" },
+    "createdAt": { "type": "string" },
+    "updatedAt": { "type": "string" }
+  }
+}

@@ -20,3 +20,8 @@ def test_get_booking_by_id(user_bookings_api, new_booking):
 
     assert response.status_code == 200, response.text
     assert response.json() == new_booking
+
+def test_user_cannot_delete_booking(user_bookings_api, new_booking):
+    response = user_bookings_api.delete(new_booking["id"])
+    assert response.status_code == 403, response.text
+    assert response.json()["error"]["code"] == "FORBIDDEN"
